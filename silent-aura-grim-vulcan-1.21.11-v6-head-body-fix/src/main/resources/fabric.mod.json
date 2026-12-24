@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "id": "silent-aura",
+  "version": "${version}",
+  "name": "Silent Aura (Grim + Vulcan Ping & 65% Sens)",
+  "description": "360-degree GrimAC & Vulcan compatible combat assist for Fabric 1.21.11 optimized for latency/jitter compensation and 65% mouse sensitivity (800-1000 DPI).",
+  "authors": [
+    "SilentAura"
+  ],
+  "contact": {},
+  "license": "CC0-1.0",
+  "icon": "assets/silent-aura/icon.png",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.silentaura.SilentAuraMod"
+    ],
+    "client": [
+      "com.silentaura.client.SilentAuraClient"
+    ]
+  },
+  "mixins": [
+    {
+      "config": "silent-aura.client.mixins.json",
+      "environment": "client"
+    }
+  ],
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
