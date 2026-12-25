@@ -109,7 +109,7 @@ public class SilentAuraClient implements ClientModInitializer {
         // Пинг-компенсированный порог шкалы перезарядки (0.985 - 1.000)
         float requiredScale = PingTracker.getRequiredCooldownScale();
         if (player.getAttackStrengthScale(0.5f) < requiredScale) {
-            resetTickCounters();
+            // Счётчики не сбрасываем: иначе после перезарядки теряется ещё 2-3 тика на «разогрев»
             return false;
         }
 
@@ -131,7 +131,7 @@ public class SilentAuraClient implements ClientModInitializer {
         }
 
         groundedReadyTicks++;
-        if (groundedReadyTicks < 2) {
+        if (groundedReadyTicks < 1) {
             return false;
         }
 
@@ -144,7 +144,7 @@ public class SilentAuraClient implements ClientModInitializer {
             if (PingTracker.getSmoothedPingMs() > 85.0f) {
                 humanDelayTicks = 0;
             } else {
-                humanDelayTicks = ThreadLocalRandom.current().nextInt(100) < 35 ? 1 : 0;
+                humanDelayTicks = ThreadLocalRandom.current().nextInt(100) < 12 ? 1 : 0;
             }
         }
         if (humanDelayTicks > 0) {

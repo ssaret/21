@@ -29,13 +29,20 @@ public class RotationManager {
     // Калибровка под чувствительность 65% (0.65 -> 1 отсчёт мыши = 0.2464548°) и 800-1000 DPI
     public static final double CALIBRATED_SENSITIVITY = 0.65;
 
-    // Спокойное ведение на цели (3..65 отсчётов мыши за тик при 65% sens)
-    public static float calmTrackFactor = 0.26f;
-    public static int calmMaxMouseCounts = 65; // ~16.0° за тик при 65% sens
+    // Максимальное отклонение подменённой ротации от реальной камеры по каждой оси (лево/право/верх/низ)
+    public static final float MAX_ROT_OFFSET_DEG = 45.0f;
+    // Запас для удержания уже захваченной цели (гистерезис), чтобы цель не отваливалась на границе конуса
+    public static final float LOCK_CONE_MARGIN_DEG = 6.0f;
 
-    // Баллистический флик (резкий кистевой разворот при 800-1000 DPI и 65% sens)
-    public static float flickFactor = 0.68f;
-    public static int flickMaxMouseCounts = 180; // lower total step cap to keep head/body turns from snapping
+    // Ведение на цели: доля оставшегося угла за тик и потолок шага в градусах (потолок пересчитывается в отсчёты мыши)
+    public static float calmTrackFactor = 0.60f;
+    public static float calmMaxStepDeg = 30.0f;
+
+    // Баллистический флик: быстрый разворот, потолок шага в градусах
+    public static float flickFactor = 0.90f;
+    public static float flickMaxStepDeg = 45.0f;
+    public static float flickBrakeStepDeg = 24.0f;
+    public static float returnMaxStepDeg = 30.0f;
 
     private static Player currentTarget = null;
     private static float serverYRot;
@@ -96,7 +103,7 @@ public class RotationManager {
         Vec3 eyePos = client.player.getEyePosition();
 
         // Проверяем валидность текущей цели
-        if (currentTarget != null && !isValidTarget(client, currentTarget, eyePos, lockFov)) {
+        if (currentTarget != null && !isValidTarget(client, currentTarget, eyePos, lockFov, false)) {
             currentTarget = null;
             flickBurstTicks = 0;
             switchCooldownTicks = ThreadLocalRandom.current().nextInt(2, 4);
@@ -106,7 +113,7 @@ public class RotationManager {
         if (currentTarget == null && switchCooldownTicks == 0) {
             float effectiveAcquireFov = Mth.clamp(acquireFov, 10.0f, 360.0f);
             currentTarget = client.level.players().stream()
-                    .filter(p -> isValidTarget(client, p, eyePos, effectiveAcquireFov))
+                    .filter(p -> isValidTarget(client, p, eyePos, effectiveAcquireFov, true))
                     .min(Comparator.comparingDouble(p -> {
                         Vec3 visible = getVisibleAimPoint(client, eyePos, p, false);
                         if (visible == null) {
@@ -148,11 +155,13 @@ public class RotationManager {
                 hasRotation = true;
             }
 
-            float[] targetAngles = calculateAngles(eyePos, aimPoint);
-            float angularGap = getAngleFrom(serverYRot, serverXRot, eyePos, aimPoint);
+            float[] targetAngles = limitToRotationCone(client.player, calculateAngles(eyePos, aimPoint));
+            float angularGap = (float) Math.hypot(
+                    Math.abs(Mth.wrapDegrees(targetAngles[0] - serverYRot)),
+                    Math.abs(targetAngles[1] - serverXRot));
 
-            // Резкий флик при быстром стрейфе цели за спину (> 38°)
-            if (flickBurstTicks == 0 && angularGap > 38.0f) {
+            // Резкий флик при быстром стрейфе цели (> 24°)
+            if (flickBurstTicks == 0 && angularGap > 24.0f) {
                 startFlickBurst(angularGap > 85.0f ? 3 : 2, angularGap);
             }
 
@@ -238,7 +247,7 @@ public class RotationManager {
         offsetZ = Mth.lerp(0.24, offsetZ, Mth.clamp(targetZ, -0.075, 0.075));
     }
 
-    private static boolean isValidTarget(Minecraft client, Player target, Vec3 eyePos, float allowedFov) {
+    private static boolean isValidTarget(Minecraft client, Player target, Vec3 eyePos, float allowedFov, boolean acquiring) {
         if (target == null || target == client.player) {
             return false;
         }
@@ -256,6 +265,12 @@ public class RotationManager {
 
         Vec3 visiblePoint = getVisibleAimPoint(client, eyePos, target, false);
         if (visiblePoint == null) {
+            return false;
+        }
+
+        // Ротация не может уходить от камеры больше чем на MAX_ROT_OFFSET_DEG: цели вне этого конуса не берём
+        if (!isWithinRotationCone(client.player, eyePos, visiblePoint,
+                acquiring ? MAX_ROT_OFFSET_DEG : MAX_ROT_OFFSET_DEG + LOCK_CONE_MARGIN_DEG)) {
             return false;
         }
 
@@ -496,11 +511,10 @@ public class RotationManager {
         float rawDeltaPitch = targetPitch - currentPitch;
 
         float totalDistance = (float) Math.hypot(rawDeltaYaw, rawDeltaPitch);
-        if (totalDistance < 0.05f) {
-            return new float[]{currentYaw, currentPitch};
-        }
-
         float gcd = getMouseGcd(client);
+        if (totalDistance < 0.05f) {
+            return enforceRotationCone(client.player, currentYaw, currentPitch, gcd);
+        }
         ThreadLocalRandom rng = ThreadLocalRandom.current();
         float dynamicFactor;
         int maxCounts;
@@ -515,18 +529,18 @@ public class RotationManager {
                     : (0.95f + 0.15f * (float) Math.sin(phaseProgress * Math.PI));
             float jitter = 0.93f + rng.nextFloat() * 0.14f;
 
-            dynamicFactor = Mth.clamp(flickFactor * ballisticProfile * jitter, 0.36f, 0.80f);
-            maxCounts = (flickBurstTicks == 1) ? 110 : flickMaxMouseCounts; // shorter braking step and a bounded burst step
+            dynamicFactor = Mth.clamp(flickFactor * ballisticProfile * jitter, 0.60f, 0.97f);
+            maxCounts = degreesToCounts((flickBurstTicks == 1) ? flickBrakeStepDeg : flickMaxStepDeg, gcd);
         } else if (trackingTarget) {
             float normalizedDist = Mth.clamp(totalDistance / 32.0f, 0.0f, 1.0f);
             float curveMultiplier = 0.72f + 0.45f * (float) Math.sin(normalizedDist * Math.PI * 0.5);
             float jitter = 0.88f + rng.nextFloat() * 0.24f;
 
-            dynamicFactor = Mth.clamp(calmTrackFactor * curveMultiplier * jitter, 0.15f, 0.42f);
-            maxCounts = calmMaxMouseCounts;
+            dynamicFactor = Mth.clamp(calmTrackFactor * curveMultiplier * jitter, 0.45f, 0.85f);
+            maxCounts = degreesToCounts(calmMaxStepDeg, gcd);
         } else {
-            dynamicFactor = 0.36f + rng.nextFloat() * 0.08f;
-            maxCounts = 130;
+            dynamicFactor = 0.55f + rng.nextFloat() * 0.10f;
+            maxCounts = degreesToCounts(returnMaxStepDeg, gcd);
         }
 
         float stepYaw = rawDeltaYaw * dynamicFactor;
@@ -551,7 +565,56 @@ public class RotationManager {
 
         float nextYaw = currentYaw + yawCounts * gcd;
         float nextPitch = Mth.clamp(currentPitch + pitchCounts * gcd, -90.0f, 90.0f);
-        return new float[]{nextYaw, nextPitch};
+        return enforceRotationCone(client.player, nextYaw, nextPitch, gcd);
+    }
+
+    private static int degreesToCounts(float degrees, float gcd) {
+        return Math.max(1, Math.round(degrees / gcd));
+    }
+
+    /**
+     * Цель достижима, если её точка прицеливания лежит не дальше limitDeg от реальной камеры
+     * и по yaw, и по pitch (квадратный конус, а не круговой: лимит применяется к каждой оси отдельно).
+     */
+    private static boolean isWithinRotationCone(Player player, Vec3 eyePos, Vec3 point, float limitDeg) {
+        float[] a = calculateAngles(eyePos, point);
+        float yawOff = Math.abs(Mth.wrapDegrees(a[0] - player.getYRot()));
+        float pitchOff = Math.abs(a[1] - player.getXRot());
+        return yawOff <= limitDeg && pitchOff <= limitDeg;
+    }
+
+    /** Ограничивает желаемые углы конусом MAX_ROT_OFFSET_DEG вокруг реальной камеры. */
+    private static float[] limitToRotationCone(Player player, float[] angles) {
+        float camYaw = player.getYRot();
+        float camPitch = player.getXRot();
+        float yawOff = Mth.clamp(Mth.wrapDegrees(angles[0] - camYaw), -MAX_ROT_OFFSET_DEG, MAX_ROT_OFFSET_DEG);
+        float pitch = Mth.clamp(angles[1], camPitch - MAX_ROT_OFFSET_DEG, camPitch + MAX_ROT_OFFSET_DEG);
+        return new float[]{Mth.wrapDegrees(camYaw + yawOff), Mth.clamp(pitch, -90.0f, 90.0f)};
+    }
+
+    /**
+     * Жёстко удерживает итоговую ротацию в пределах MAX_ROT_OFFSET_DEG от камеры.
+     * Излишек срезается целым числом отсчётов мыши, чтобы ротация осталась на сетке GCD.
+     */
+    private static float[] enforceRotationCone(Player player, float yaw, float pitch, float gcd) {
+        if (player == null || gcd <= 0.0f) {
+            return new float[]{yaw, pitch};
+        }
+        float camYaw = player.getYRot();
+        float camPitch = player.getXRot();
+
+        float yawOff = Mth.wrapDegrees(yaw - camYaw);
+        if (Math.abs(yawOff) > MAX_ROT_OFFSET_DEG) {
+            float excess = Math.abs(yawOff) - MAX_ROT_OFFSET_DEG;
+            yaw -= Math.signum(yawOff) * (float) Math.ceil(excess / gcd) * gcd;
+        }
+
+        float pitchOff = pitch - camPitch;
+        if (Math.abs(pitchOff) > MAX_ROT_OFFSET_DEG) {
+            float excess = Math.abs(pitchOff) - MAX_ROT_OFFSET_DEG;
+            pitch -= Math.signum(pitchOff) * (float) Math.ceil(excess / gcd) * gcd;
+        }
+        return new float[]{yaw, Mth.clamp(pitch, -90.0f, 90.0f)};
     }
 
     public static float getMouseGcd(Minecraft client) {
